@@ -7,6 +7,7 @@ hetmech-pg_dump.sql.gz
 connectivity-search-pg_dump.sql.gz
 db.sqlite3
 /database
+.env
 
 # Manage command downloads
 /dj_hetmech_app/management/commands/downloads
@@ -18,3 +19,6 @@ __pycache__
 # System files
 *~
 .vscode
+
+# other large data files acquired from external sources
+/data
