@@ -12,7 +12,6 @@ import functools
 import hashlib
 import pathlib
 import zipfile
-from urllib.request import urlretrieve
 from typing import Dict, NamedTuple, Iterable, Tuple
 
 import hetnetpy.readwrite
@@ -25,7 +24,7 @@ from hetmatpy.hetmat.archive import load_archive
 
 import dj_hetmech_app.models as hetmech_models
 from dj_hetmech_app.utils import (
-    get_neo4j_driver,
+    graph_read,
     timed,
 )
 
@@ -209,26 +208,23 @@ class Command(BaseCommand):
           properties(node) AS node_properties
         ORDER BY neo4j_id
         '''
-        driver = get_neo4j_driver()
-        with driver.session() as session:
-            results = session.run(query)
-            results = [dict(result) for result in results]
-            objs = list()
-            for result in results:
-                properties = result['node_properties']
-                identifier = properties.pop('identifier')
-                metanode = metagraph.get_metanode(result['node_label'])
-                objs.append(hetmech_models.Node(
-                    id=result['neo4j_id'],
-                    metanode=self._get_metanode(metanode.identifier),
-                    identifier=str(identifier),
-                    identifier_type=identifier.__class__.__name__,
-                    name=properties.pop('name'),
-                    properties=properties,
-                ))
-                if len(objs) >= self.options['batch_size']:
-                    hetmech_models.Node.objects.bulk_create(objs)
-                    objs = list()
+        results = graph_read(query)
+        objs = list()
+        for result in results:
+            properties = result['node_properties']
+            identifier = properties.pop('identifier')
+            metanode = metagraph.get_metanode(result['node_label'])
+            objs.append(hetmech_models.Node(
+                id=result['neo4j_id'],
+                metanode=self._get_metanode(metanode.identifier),
+                identifier=str(identifier),
+                identifier_type=identifier.__class__.__name__,
+                name=properties.pop('name'),
+                properties=properties,
+            ))
+            if len(objs) >= self.options['batch_size']:
+                hetmech_models.Node.objects.bulk_create(objs)
+                objs = list()
         hetmech_models.Node.objects.bulk_create(objs)
 
     def _populate_degree_grouped_permutation_table(self, length):
@@ -361,10 +357,26 @@ class Command(BaseCommand):
         Values are like 'md5:81043d9c041c7a98364f398139a01edf'.
         """
         url = f"https://zenodo.org/api/records/{record_id}"
-        response = requests.get(url)
+        response = requests.get(url, timeout=(5, 60))
         response.raise_for_status()
         results = response.json()
         return {info["key"]: info["checksum"] for info in results["files"]}
+
+    @staticmethod
+    def download(url, destination):
+        """Publish completed downloads only. A timeout must not poison the cache."""
+        from tempfile import NamedTemporaryFile
+        with requests.get(url, stream=True, timeout=(10, 120)) as response:
+            response.raise_for_status()
+            with NamedTemporaryFile(dir=destination.parent, delete=False) as output:
+                temporary = pathlib.Path(output.name)
+                try:
+                    for chunk in response.iter_content(1024 * 1024):
+                        output.write(chunk)
+                    output.close()
+                    temporary.replace(destination)
+                finally:
+                    temporary.unlink(missing_ok=True)
 
     def zenodo_download(self, record_id, filename):
         """
@@ -381,7 +393,7 @@ class Command(BaseCommand):
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             url = f'https://zenodo.org/record/{record_id}/files/{filename}'
-            urlretrieve(url, path)
+            self.download(url, path)
         checksum = f"md5:{self.md5_hex_digest(path)}"
         expected = checksums[filename]
         if checksum != expected:
@@ -420,5 +432,5 @@ class Command(BaseCommand):
         if not local_path.exists():
             local_path.parent.mkdir(parents=True, exist_ok=True)
             url = f'https://github.com/{repo}/raw/{commit}/{path}'
-            urlretrieve(url, local_path)
+            self.download(url, local_path)
         return local_path

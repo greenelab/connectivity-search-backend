@@ -6,7 +6,7 @@ import hetnetpy.neo4j
 
 from dj_hetmech_app.utils import (
     get_hetionet_metagraph,
-    get_neo4j_driver,
+    graph_read,
 )
 
 
@@ -26,11 +26,8 @@ def get_node_degree(node_id, rel_type):
     from hetnetpy.hetnet import MetaEdge
     if isinstance(rel_type, MetaEdge):
         rel_type = rel_type.neo4j_rel_type
-    driver = get_neo4j_driver()
-    with driver.session() as session:
-        results = session.run(cypher_degree_query, node_id=node_id, rel_type=rel_type)
-        result = results.single()
-    return result['degree'] if result else 0
+    records = graph_read(cypher_degree_query, {"node_id": node_id, "rel_type": rel_type})
+    return records[0]["degree"] if records else 0
 
 
 def get_pathcount_record(metapath, source_id, target_id, path_count, raw_dwpc):
@@ -51,15 +48,7 @@ def get_pathcount_record(metapath, source_id, target_id, path_count, raw_dwpc):
     pathcount_record = pathcounts_qs.first()
     pathcounts_qs_count = pathcounts_qs.count()
     if pathcounts_qs_count > 1:
-        # see https://github.com/greenelab/connectivity-search-backend/issues/43
-        import pandas
-        qs_df = pandas.DataFrame.from_records(pathcounts_qs.all().values())
-        logging.warning(
-            f'get_paths returned {pathcounts_qs_count} results, '
-            'but database should not have more than one row (including inverse orientation) for '
-            f'{metapath.abbrev} from {source_id} to {target_id}.\n'
-            + qs_df.to_string(index=False)
-        )
+        logging.warning("Duplicate path-count records for the selected orientation")
     if pathcount_record:
         pathcount_record.reversed = pathcount_record.metapath.abbreviation != metapath.abbrev
         return pathcount_record
@@ -77,9 +66,14 @@ def get_pathcount_record(metapath, source_id, target_id, path_count, raw_dwpc):
     source_degree = get_node_degree(source_id, metapath[0])
     target_degree = get_node_degree(target_id, metapath[-1])
     import numpy
+    if not metapath_record.dwpc_raw_mean:
+        return None
     dwpc = numpy.arcsinh(raw_dwpc / metapath_record.dwpc_raw_mean)
-    dgp_record = DegreeGroupedPermutation.objects.get(
-        metapath=metapath_record, source_degree=source_degree, target_degree=target_degree)
+    try:
+        dgp_record = DegreeGroupedPermutation.objects.get(
+            metapath=metapath_record, source_degree=source_degree, target_degree=target_degree)
+    except DegreeGroupedPermutation.DoesNotExist:
+        return None
     hetmatpy_info = {
         'dwpc': dwpc,
         'n': dgp_record.n_dwpcs,
@@ -117,19 +111,17 @@ def get_paths(metapath, source_id, target_id, limit=None):
 
     query = hetnetpy.neo4j.construct_pdp_query(
         metapath, property='identifier', path_style='id_lists', aggregate_columns=True)
-    if limit is not None:
-        assert isinstance(limit, int) and limit >= 0
-        # when limit is 0, we still need to return at least 1 row to sniff path_count and raw_dwpc
-        query += f'\nLIMIT {max(1, limit)}'
-    driver = get_neo4j_driver()
+    # Bind identifiers and the numeric limit separately from generated Cypher.
+    # Even a metadata-only response (limit=0) needs PC and DWPC from the first row.
     neo4j_params = {
         'source': source_identifier,
         'target': target_identifier,
         'w': 0.5,
     }
-    with driver.session() as session:
-        results = session.run(query, neo4j_params)
-        results = [dict(record) for record in results]
+    if limit is not None:
+        query += '\nLIMIT $limit'
+        neo4j_params['limit'] = max(1, limit)
+    results = graph_read(query, neo4j_params)
 
     metapath_score = None
     pathcount_record = get_pathcount_record(
@@ -140,7 +132,8 @@ def get_paths(metapath, source_id, target_id, limit=None):
     if pathcount_record:
         import math
         adj_p_value = pathcount_record.get_adjusted_p_value()
-        metapath_score = -math.log10(adj_p_value)
+        if adj_p_value is not None and adj_p_value > 0:
+            metapath_score = -math.log10(adj_p_value)
 
     neo4j_node_ids = set()
     neo4j_rel_ids = set()
@@ -200,11 +193,9 @@ def get_neo4j_node_info(node_ids):
     """
     Return information on nodes corresponding to the input neo4j node ids.
     """
-    node_ids = sorted(node_ids)
-    driver = get_neo4j_driver()
-    with driver.session() as session:
-        results = session.run(cypher_node_query, node_ids=node_ids)
-        results = [dict(record) for record in results]
+    if not node_ids:
+        return {}
+    results = graph_read(cypher_node_query, {"node_ids": sorted(node_ids)})
     metagraph = get_hetionet_metagraph()
     for record in results:
         metanode = metagraph.get_metanode(record['node_label'])
@@ -231,11 +222,9 @@ def get_neo4j_rel_info(rel_ids):
     Return information on relationships corresponding to the
     input neo4j relationship ids.
     """
-    rel_ids = sorted(rel_ids)
-    driver = get_neo4j_driver()
-    with driver.session() as session:
-        results = session.run(cypher_rel_query, rel_ids=rel_ids)
-        results = [dict(record) for record in results]
+    if not rel_ids:
+        return {}
+    results = graph_read(cypher_rel_query, {"rel_ids": sorted(rel_ids)})
     metagraph = get_hetionet_metagraph()
     for record in results:
         metaedge = metagraph.get_metaedge(record['rel_type'])
