@@ -15,7 +15,6 @@ bash media/models-schema.sh
 ```
 """
 
-from django.contrib.postgres.fields import JSONField
 from django.db import models
 
 
@@ -34,7 +33,7 @@ class Node(models.Model):
         ('int', 'integer'),
     ])
     name = models.CharField(max_length=200)
-    properties = JSONField(db_column='data')  # Migrate database field in future
+    properties = models.JSONField(db_column='data')  # Migrate database field in future
 
     class Meta:
         # unique_together implies index_together in postgres
@@ -42,9 +41,11 @@ class Node(models.Model):
         unique_together = ('metanode', 'identifier')
 
     def get_cast_identifier(self):
-        import builtins
-        caster = getattr(builtins, self.identifier_type)
-        return caster(self.identifier)
+        if self.identifier_type == "str":
+            return self.identifier
+        if self.identifier_type == "int":
+            return int(self.identifier)
+        raise ValueError("Unknown node identifier type")
 
 
 class Metapath(models.Model):
@@ -93,4 +94,6 @@ class PathCount(models.Model):
 
     def get_adjusted_p_value(self):
         """Return Bonferroni adjusted p-value."""
+        if self.p_value is None:
+            return None
         return min(1.0, self.p_value * self.metapath.n_similar)

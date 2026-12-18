@@ -235,6 +235,18 @@ def metapath_from_abbrev(abbreviation):
 
 @functools.lru_cache()
 def get_neo4j_driver():
+    from django.conf import settings
     from neo4j import GraphDatabase
-    driver = GraphDatabase.driver('bolt://neo4j.het.io')
-    return driver
+    return GraphDatabase.driver(
+        settings.NEO4J_URI,
+        connection_timeout=5,
+        connection_acquisition_timeout=10,
+        max_connection_pool_size=4,
+    )
+
+
+def graph_read(query, parameters=None):
+    """Use the graph server's transaction timeout and consume rows before closing."""
+    from neo4j import READ_ACCESS
+    with get_neo4j_driver().session(default_access_mode=READ_ACCESS) as session:
+        return [dict(record) for record in session.run(query, parameters)]

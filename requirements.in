@@ -1,0 +1,18 @@
+# Runtime and database import dependencies. See README.md for lock updates.
+Django==5.2.20
+django-cors-headers==4.9.0
+django-filter==26.2
+djangorestframework==3.18.3
+gunicorn==27.0.1
+Markdown==3.11.4
+psycopg[binary]==3.3.10
+PyYAML==6.0.5
+requests==2.34.2
+# Retain Bolt 3 protocol support until the public graph is migrated.
+neo4j==5.28.8
+hetnetpy==0.3.1
+hetmatpy==0.1.0
+numpy==2.3.5
+pandas==2.3.3
+scipy==1.18.1
+tqdm==4.70.2

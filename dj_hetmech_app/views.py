@@ -1,15 +1,51 @@
-import functools
+from functools import cached_property
 
 from django.db.models import Q
-from rest_framework import filters
+from django.shortcuts import get_object_or_404
+from rest_framework.exceptions import NotFound, ParseError
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework.reverse import reverse
 from rest_framework.views import APIView
 from rest_framework.viewsets import ReadOnlyModelViewSet
 
-from .models import Node, PathCount
+from .models import Metapath, Node, PathCount
 from .serializers import NodeSerializer, MetapathSerializer, PathCountDgpSerializer
+
+
+MAX_NODE_ID = 2_147_483_647
+
+
+def get_limit(request, default=100):
+    value = request.query_params.get("limit")
+    if value is None:
+        return default
+    try:
+        limit = int(value)
+    except ValueError:
+        raise ParseError("Expected an integer for limit.")
+    if limit > 2**63 - 1:
+        raise ParseError("Limit exceeds the database integer range.")
+    return None if limit < 0 else limit
+
+
+def checked_metapath(abbreviation, source, target):
+    """Validate against the metagraph even if no path counts are stored."""
+    from .utils import metapath_from_abbrev
+    try:
+        path = metapath_from_abbrev(abbreviation)
+    except (KeyError, ValueError, AttributeError, AssertionError, IndexError, RecursionError):
+        raise ParseError("Unknown metapath.")
+    if not path or path.abbrev != abbreviation:
+        raise ParseError("Expected a canonical metapath abbreviation.")
+    endpoints = (source.metanode_id, target.metanode_id)
+    if (path.source().identifier, path.target().identifier) == endpoints:
+        return path
+    # The complete list may return a stored ID for the opposite orientation.
+    if ((path.target().identifier, path.source().identifier) == endpoints
+            and Metapath.objects.filter(pk=abbreviation).exists()):
+        return path.inverse
+    raise ParseError("Metapath does not match the selected nodes.")
 
 
 @api_view(['GET'])
@@ -45,31 +81,33 @@ class NodeViewSet(ReadOnlyModelViewSet):
     """
     http_method_names = ['get']
     serializer_class = NodeSerializer
-    filter_backends = (filters.SearchFilter, )
 
-    @functools.lru_cache()
-    def get_serializer_context(self):
-        """
-        Add metapath_counts to context if "other-node" was specified.
-        https://stackoverflow.com/a/52859696/4651668
-        """
-        context = super().get_serializer_context()
-        search_against = context['request'].query_params.get('other-node')
-        if search_against is None:
-            return context
+    @cached_property
+    def metapath_counts(self):
+        # Only cache for this request. A global LRU would retain requests and headers.
+        node = self.request.query_params.get("other-node")
+        if node is None:
+            return None
         try:
-            search_against = int(search_against)
+            node = int(node)
+            if not 0 <= node <= MAX_NODE_ID:
+                raise ValueError
         except ValueError:
-            return context
-        from dj_hetmech_app.utils.paths import get_metapath_counts_for_node
-        context['metapath_counts'] = get_metapath_counts_for_node(search_against)
+            raise ParseError("Invalid other-node identifier.")
+        from .utils.paths import get_metapath_counts_for_node
+        return get_metapath_counts_for_node(node)
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        if self.metapath_counts is not None:
+            context['metapath_counts'] = self.metapath_counts
         return context
 
     def get_queryset(self):
         """Optionally restricts the returned nodes based on `metanodes` and
         `search` parameters in the URL.
         """
-        queryset = Node.objects.all()
+        queryset = Node.objects.order_by("pk")
 
         # 'metanodes' parameter for exact match on metanode abbreviation
         metanodes = get_metanodes(self.request)
@@ -79,6 +117,8 @@ class NodeViewSet(ReadOnlyModelViewSet):
         # 'search' parameter to search 'identifier' and 'name' fields
         search_str = self.request.query_params.get('search', None)
         if search_str is not None:
+            if "\x00" in search_str:
+                raise ParseError("Invalid search term.")
             from django.contrib.postgres.search import TrigramSimilarity
             from django.db.models import Case, When, Value, IntegerField
 
@@ -86,10 +126,9 @@ class NodeViewSet(ReadOnlyModelViewSet):
             similarity = self.request.query_params.get('similarity', "0.3")
             try:
                 similarity = float(similarity)
-                if similarity <= 0 or similarity > 1.0:
+                if not 0 < similarity <= 1.0:
                     raise ValueError
             except ValueError:
-                from rest_framework.exceptions import ParseError
                 raise ParseError(
                     {'error': 'Value of similarity must be in (0, 1.0]'}
                 )
@@ -115,7 +154,7 @@ class NodeViewSet(ReadOnlyModelViewSet):
                 '-identifier_prefix_match', '-name_substr_match', '-similarity', 'name'
             )
         elif 'other-node' in self.request.query_params:
-            metapath_counts = self.get_serializer_context()['metapath_counts']
+            metapath_counts = self.metapath_counts
             queryset = queryset.filter(pk__in=set(metapath_counts))
             queryset = sorted(queryset, key=lambda node: metapath_counts[node.pk], reverse=True)
 
@@ -133,9 +172,15 @@ class RandomNodePairView(APIView):
     def get(self, request):
         import random
         # More info on random row lookup at https://stackoverflow.com/a/56119397/4651668
-        max_id = PathCount.objects.last().id
-        random_id = random.randint(0, max_id)
-        pathcount_row = PathCount.objects.get(pk=random_id)
+        last = PathCount.objects.last()
+        if last is None:
+            raise NotFound("No node pairs available.")
+        max_id = last.id
+        # AutoField IDs can have gaps, and usually start at one.
+        pathcount_row = PathCount.objects.filter(pk__gte=random.randint(0, max_id)).first()
+        if pathcount_row is None:
+            raise NotFound("No node pairs available.")
+        random_id = pathcount_row.pk
         n_metapaths = PathCount.objects.filter(source=pathcount_row.source, target=pathcount_row.target).count()
 
         data = {
@@ -152,7 +197,7 @@ class QueryMetapathsView(APIView):
     """
     Return metapaths between a given source and target node whose path count information is stored in the database.
     Specify `complete` to also return metapaths of unknown significance whose path count information is not stored in the database.
-    If not specified, `limit` defaults to returning all metapaths (i.e. without limit).
+    Return all metapaths by default, optionally reduced with `limit`.
 
     The database only stores a single orientation of a metapath.
     For example, if GpPpGaD is stored between the given source and target node, DaGpPpG would not also be stored.
@@ -168,11 +213,13 @@ class QueryMetapathsView(APIView):
         from .utils.paths import get_pathcount_queryset, get_metapath_queryset
         pathcounts = get_pathcount_queryset(source, target)
         pathcounts = PathCountDgpSerializer(pathcounts, many=True).data
-        pathcounts.sort(key=lambda x: (x['adjusted_p_value'], x['p_value'], x['metapath_abbreviation']))
-        if limit is not None:
-            pathcounts = pathcounts[:limit]
+        pathcounts.sort(key=lambda x: (
+            x['adjusted_p_value'] is None, x['adjusted_p_value'],
+            x['p_value'], x['metapath_abbreviation']
+        ))
+        pathcounts = pathcounts[:limit]
 
-        if 'complete' in request.query_params:
+        if 'complete' in request.query_params and (limit is None or len(pathcounts) < limit):
             metapaths_present = {x['metapath_id'] for x in pathcounts}
             metapath_qs = get_metapath_queryset(
                 source_node.metanode,
@@ -182,10 +229,6 @@ class QueryMetapathsView(APIView):
             if limit is not None:
                 metapath_qs = metapath_qs[:limit - len(pathcounts)]
             pathcounts += MetapathSerializer(metapath_qs, many=True).data
-
-        # `metapath_qs = metapath_qs[:0]` doesn't filter to an empty query set`
-        if limit is not None:
-            pathcounts = pathcounts[:limit]
 
         remove_keys = {'source', 'target', 'metapath_source', 'metapath_target'}
         for dictionary in pathcounts:
@@ -218,7 +261,7 @@ class QueryPathsView(APIView):
     """
     For a given source node, target node, and metapath, return the actual paths comprising the path count / DWPC.
     These paths have not been pre-computed and are extracted on-the-fly from the Hetionet Neo4j Browser.
-    Therefore, it is advisable to avoid querying a source-target-metapath pair with a path count exceeding 10,000.
+    The default is 100 paths. A negative limit returns all paths and zero returns metadata only.
     Because results are ordered by PDP / percent_of_DWPC, reducing `limit` does not prevent neo4j from having to exhaustively traverse all paths.
     """
     http_method_names = ['get']
@@ -226,48 +269,17 @@ class QueryPathsView(APIView):
     def get(self, request, source, target, metapath):
         source_node = get_object_or_404(Node, pk=source)
         target_node = get_object_or_404(Node, pk=target)
-        # TODO: validate "metapath" is a valid abbreviation
-        limit = get_limit(request, default=100)
+        limit = get_limit(request)
+        path = checked_metapath(metapath, source_node, target_node)
 
         from .utils.paths import get_paths
-        output = get_paths(metapath, source_node.id, target_node.id, limit=limit)
-        return Response(output)
-
-
-def get_object_or_404(klass, *args, **kwargs):
-    """
-    Similar to `django.shortcuts.get_object_or_404` but raises NotFound and produces a more verbose error message.
-    """
-    from django.shortcuts import _get_queryset
-    from rest_framework.exceptions import NotFound
-    queryset = _get_queryset(klass)
-    try:
-        return queryset.get(*args, **kwargs)
-    except queryset.model.DoesNotExist as e:
-        error = e
-    except queryset.model.MultipleObjectsReturned as e:
-        error = e
-    message = f"{error} Lookup parameters: args={args} kwargs={kwargs}"
-    raise NotFound(message)
+        return Response(get_paths(path, source_node.id, target_node.id, limit=limit))
 
 
 def get_metanodes(request):
-    metanodes = request.query_params.get('metanodes')
-    if metanodes is not None:
-        assert isinstance(metanodes, str)
-        metanodes = metanodes.split(',')
-    return metanodes
-
-
-def get_limit(request, default: int = 100):
-    from rest_framework.exceptions import ParseError
-    limit = request.query_params.get('limit', default)
-    if limit is None:
+    value = request.query_params.get("metanodes")
+    if value is None:
         return None
-    try:
-        limit = int(limit)
-    except Exception:
-        raise ParseError("limit is not a valid number")
-    if limit < 0:
-        limit = None
-    return limit
+    if "\x00" in value:
+        raise ParseError("Invalid metanode abbreviation.")
+    return value.split(",")
